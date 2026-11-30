@@ -30,10 +30,13 @@
       >{{ launcher.notice }}</NAlert
     >
     <div class="workspace-body">
-      <aside class="account-list">
-        <div class="account-heading">
-          <strong>账号 · {{ accounts.length }}</strong
-          ><NButton text type="primary" @click="router.push('/tokens')"
+      <aside class="account-list" :class="{ expanded: accountListExpanded }">
+        <div class="account-heading" @click="toggleAccountList">
+          <strong>账号 · {{ accounts.length }}</strong>
+          <span class="account-toggle-hint">{{
+            accountListExpanded ? "收起" : "展开"
+          }}</span>
+          <NButton text type="primary" @click.stop="router.push('/tokens')"
             >管理 Tokens</NButton
           >
         </div>
@@ -92,7 +95,10 @@
         ></NEmpty>
         <div
           class="game-grid"
-          :class="{ automatic: automatic && !launcher.focusId }"
+          :class="{
+            automatic: automatic && !launcher.focusId,
+            'focus-mode': Boolean(launcher.focusId),
+          }"
           :style="gridStyle"
         >
           <!-- Stable DOM order preserves iframe documents when the visual order changes. -->
@@ -315,6 +321,10 @@ const tokens = useTokenStore();
 const router = useRouter();
 const route = useRoute();
 const search = ref("");
+const accountListExpanded = ref(false);
+const toggleAccountList = () => {
+  accountListExpanded.value = !accountListExpanded.value;
+};
 const gameArea = ref(null);
 const panels = new Map();
 const showDefaults = ref(false);
@@ -505,6 +515,10 @@ h1 {
   justify-content: space-between;
   gap: 8px;
 }
+/* 展开提示仅在手机端显示 */
+.account-toggle-hint {
+  display: none;
+}
 .account-scroll {
   min-height: 0;
   overflow-y: auto;
@@ -649,27 +663,184 @@ iframe {
     width: 190px;
   }
 }
+/* 手机端：放弃 fixed 固定框，交回文档流，让页面正常滚动 */
 @media (max-width: 640px) {
-  .workspace-body {
-    flex-direction: column;
+  .game-workspace {
+    position: static;
+    inset: auto;
+    height: auto;
+    min-height: auto;
+    gap: 8px;
+    padding: 10px 10px 32px;
   }
-  .account-list {
-    width: auto;
-    max-height: 220px;
+  .workspace-heading {
+    gap: 6px;
+    align-items: flex-start;
+    flex-wrap: wrap;
   }
-  .account-scroll {
-    display: flex;
-    gap: 12px;
-    overflow: auto;
-  }
-  .account-row {
-    min-width: 180px;
-  }
-  .game-grid.automatic {
-    grid-template-columns: 1fr;
+  .workspace-heading h1 {
+    font-size: 17px;
   }
   .workspace-heading p {
     display: none;
+  }
+  /* 顶栏按钮组：允许换行，压缩留白，避免溢出 */
+  .workspace-heading :deep(.n-space) {
+    flex-wrap: wrap;
+    gap: 6px !important;
+    width: 100%;
+  }
+  .sound-control {
+    height: 28px;
+    font-size: 12px;
+  }
+  .workspace-body {
+    flex-direction: column;
+    gap: 8px;
+    min-height: 0;
+  }
+
+  /* 账号列表：默认收起成一行，点标题展开为横向滑动卡片 */
+  .account-list {
+    width: auto;
+    max-height: none;
+    gap: 6px;
+    padding: 8px 10px;
+    flex-shrink: 0;
+  }
+  .account-heading {
+    cursor: pointer;
+    user-select: none;
+    gap: 6px;
+  }
+  .account-toggle-hint {
+    display: inline-flex;
+    align-items: center;
+    color: #8d99ae;
+    font-size: 11px;
+    font-weight: normal;
+    margin-right: auto;
+    pointer-events: none;
+  }
+  /* 收起状态下隐藏搜索与账号卡片，只保留一行标题 */
+  .account-list:not(.expanded) :deep(.n-input),
+  .account-list:not(.expanded) .account-scroll {
+    display: none;
+  }
+  .account-list.expanded {
+    max-height: 260px;
+    overflow: hidden;
+  }
+  .account-list.expanded :deep(.n-input) {
+    margin-bottom: 2px;
+  }
+  .account-list.expanded .account-scroll {
+    display: flex;
+    flex-direction: row;
+    gap: 8px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding-bottom: 4px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .account-list.expanded .account-scroll :deep(.n-empty) {
+    width: 100%;
+    padding: 8px 0;
+  }
+  .account-list.expanded .account-row {
+    min-width: 168px;
+    max-width: 168px;
+    flex-shrink: 0;
+    padding: 8px 10px;
+    border: 1px solid var(--border-light);
+    border-radius: 8px;
+    border-bottom: none;
+  }
+  .account-name {
+    margin-bottom: 6px;
+  }
+
+  /* 游戏区：不再内部滚动，由页面统一滚动 */
+  .game-area {
+    flex: none;
+    width: 100%;
+    overflow: visible;
+  }
+  .workspace-empty {
+    margin-top: 40px;
+    padding: 12px;
+  }
+  /* 窗口一律单列、占满屏宽；内联 width 用 !important 覆盖 */
+  .game-grid,
+  .game-grid.automatic {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    grid-template-columns: none;
+    gap: 8px;
+    width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scroll-snap-type: x mandatory;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 4px;
+  }
+  .game-panel {
+    width: 88vw !important;
+    max-width: 88vw;
+    flex: 0 0 88vw;
+    min-width: 0;
+    order: 0 !important;
+    scroll-snap-align: center;
+  }
+  /* 聚焦时占满整屏 */
+  .game-grid.focus-mode .game-panel {
+    width: 100% !important;
+    max-width: 100%;
+    flex-basis: 100%;
+  }
+  .panel-heading {
+    padding: 7px 9px;
+  }
+  .panel-heading strong {
+    font-size: 12px;
+  }
+  /* 工具栏：一行放下，超出则横向滑动，不占多行高度 */
+  .panel-toolbar {
+    gap: 4px;
+    padding: 0 8px 7px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .panel-toolbar :deep(.n-button) {
+    flex-shrink: 0;
+    padding: 0 7px;
+  }
+  .fps {
+    flex-shrink: 0;
+    font-size: 9px;
+  }
+  .game-screen {
+    /* 宽度撑满面板，高度上限避免画面纵向超出视口 */
+    width: 100%;
+    max-height: calc(100vh - 240px);
+    margin: 0 auto;
+  }
+}
+/* 更窄的屏（小屏手机竖屏）进一步压缩 */
+@media (max-width: 400px) {
+  .game-workspace {
+    padding: 8px 8px 28px;
+  }
+  .game-panel {
+    width: 92vw !important;
+    max-width: 92vw;
+    flex-basis: 92vw;
+  }
+  .account-list.expanded .account-row {
+    min-width: 150px;
+    max-width: 150px;
   }
 }
 </style>
