@@ -199,6 +199,20 @@ window.WebSocket = class extends NativeWebSocket {
   }
 };
 
+// Requests that already failed and are worth retrying; the transport gives up after 25s.
+const RETRY_REQUEST = /(^|\/)(index\.[\da-f]{5,64}\.jsc)(\?|$)/i;
+const NETWORK_ERRORS = ["NetworkError", "TimeoutError", "TypeError"];
+function isRetryable(error) {
+  if (!error || error.name === "AbortError") return false;
+  if (NETWORK_ERRORS.includes(error.name)) return true;
+  // The parent reports proxy-level failures as plain errors; HTTP statuses never reach here.
+  const message = String(error.message || "");
+  return /Failed to fetch|load failed|fetch failed|network|timeout|timed out|连接|网络|超时/i.test(message) || /\bHTTP\s*5\d\d\b/.test(message);
+}
+function retryDelay(attempt) {
+  return new Promise((resolve) => nativeTimeout(resolve, Math.min(4000, 300 * 2 ** attempt)));
+}
+
 // The parent fetches public resources through the current deployment; credentials stay in the frame.
 async function proxyFetch(input, options = {}, force = false) {
   const request = new Request(input, options), target = new URL(request.url);
@@ -207,6 +221,21 @@ async function proxyFetch(input, options = {}, force = false) {
   if (disposed || request.signal.aborted) throw new DOMException("Aborted", "AbortError");
   const body = ["GET", "HEAD"].includes(request.method) ? null : await request.arrayBuffer();
   if (disposed || request.signal.aborted) throw new DOMException("Aborted", "AbortError");
+  const headers = Object.fromEntries(request.headers);
+  const retryable = request.method === "GET" && !body && RETRY_REQUEST.test(target.href);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await transferRequest(target, request, headers, body);
+    } catch (error) {
+      // A retry only makes sense while the caller still wants the resource.
+      if (!retryable || attempt >= 2 || disposed || request.signal.aborted || !isRetryable(error)) throw error;
+      report("loading", `网络不稳定，正在重试下载（${attempt + 1}/2）`);
+      await retryDelay(attempt);
+    }
+  }
+}
+
+function transferRequest(target, request, headers, body) {
   const requestId = createInstanceId();
   return new Promise((resolve, reject) => {
     const abort = () => {
@@ -217,9 +246,10 @@ async function proxyFetch(input, options = {}, force = false) {
     requests.set(requestId, { resolve, reject, finish });
     request.signal.addEventListener("abort", abort, { once: true });
     if (request.signal.aborted) return abort();
-    post("proxy-request", { requestId, url: target.href, method: request.method, headers: Object.fromEntries(request.headers), body }, body ? [body] : []);
+    post("proxy-request", { requestId, url: target.href, method: request.method, headers, body }, body ? [body] : []);
   });
 }
+// A successful response is final; only network-level failures are retried so a 403/404 cannot be masked.
 window.fetch = (input, options) => proxyFetch(input, options);
 window.__multiNetwork = { fetch: (input, options) => proxyFetch(input, options, true), dispose };
 
@@ -245,12 +275,15 @@ window.__multi = {
   installLoginGate, report, setMuted: value => audio.setMuted(value), restart: () => post("restart"), dispose,
 };
 
+// Script tags carry a version so a corrected loader is not served from the HTTP cache.
+const BOOT_SCRIPTS = ["patch.js", "src/settings.js", "game-defines.js", "utils/boot.js", "gm-support.js", "xyzw.ready.js", "1.js", "4.js", "cocos2d-js-min.js", "main.js"];
+const BOOT_VERSIONS = { "main.js": "20261130.1" };
 async function boot() {
-  for (const src of ["patch.js", "src/settings.js", "game-defines.js", "utils/boot.js", "gm-support.js", "xyzw.ready.js", "1.js", "4.js", "cocos2d-js-min.js", "main.js"]) {
+  for (const src of BOOT_SCRIPTS) {
     if (disposed) return;
     report("loading", src === "cocos2d-js-min.js" ? "正在加载游戏引擎" : "正在准备游戏启动脚本");
     await new Promise((resolve, reject) => {
-      const script = document.createElement("script"); script.src = src + "?v=20261028.1"; script.charset = "utf-8";
+      const script = document.createElement("script"); script.src = src + "?v=" + (BOOT_VERSIONS[src] || "20261028.1"); script.charset = "utf-8";
       script.onload = resolve; script.onerror = () => reject(new Error("脚本加载失败：" + src));
       document.body.append(script);
     });

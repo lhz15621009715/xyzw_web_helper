@@ -55,18 +55,13 @@ function remember(entry) {
 export async function readGameScript(url) {
   let entry = memory.get(url);
   if (!entry) {
-    let timer;
     try {
-      entry = await Promise.race([
-        (async () => (await getDatabase())?.get("scripts", url))(),
-        new Promise((resolve) => {
-          timer = setTimeout(resolve, 1000, null);
-        }),
-      ]);
+      // Large scripts take well over a second to deserialize on mobile; never abandon a
+      // pending lookup, otherwise every launch re-downloads the same multi-megabyte file.
+      entry = (await getDatabase())?.get("scripts", url);
+      entry = await entry;
     } catch {
       return null;
-    } finally {
-      clearTimeout(timer);
     }
   }
   if (
@@ -103,27 +98,26 @@ export async function cacheGameScript(url, response) {
   try {
     const db = await getDatabase();
     if (!db) return;
+    // Prune first so the new script never trips the quota while older copies are replaced.
+    const existing = (await db.getAll("metadata")).sort(
+      (a, b) => b.savedAt - a.savedAt,
+    );
+    let bytes = entry.body.byteLength;
+    for (const item of existing) {
+      if (item.url === url) continue;
+      bytes += item.size;
+      if (bytes > MAX_BYTES) {
+        await db.delete("scripts", item.url);
+        await db.delete("metadata", item.url);
+      }
+    }
     const tx = db.transaction(["scripts", "metadata"], "readwrite");
-    const scripts = tx.objectStore("scripts");
-    const metadata = tx.objectStore("metadata");
-    await scripts.put(entry);
-    await metadata.put({
+    await tx.objectStore("scripts").put(entry);
+    await tx.objectStore("metadata").put({
       url,
       size: entry.body.byteLength,
       savedAt: entry.savedAt,
     });
-    // Prune using small metadata records instead of deserializing every large script on mobile.
-    const entries = (await metadata.getAll()).sort(
-      (a, b) => b.savedAt - a.savedAt,
-    );
-    let bytes = 0;
-    for (const item of entries) {
-      bytes += item.size;
-      if (bytes > MAX_BYTES) {
-        await scripts.delete(item.url);
-        await metadata.delete(item.url);
-      }
-    }
     await tx.done;
   } catch {
     /* Private mode/quota failures must not prevent entering the game. */

@@ -43,28 +43,41 @@ export async function proxyGameResource(request, signal) {
     )
       headers.set(key, value);
   }
-  const response = await fetch(path, {
-    method,
-    headers,
-    signal,
-    credentials: "omit",
-    cache: "no-store",
-    body: ["GET", "HEAD"].includes(method) ? undefined : request.body,
-  });
+  let response;
+  try {
+    response = await fetch(path, {
+      method,
+      headers,
+      signal,
+      credentials: "omit",
+      cache: "no-store",
+      body: ["GET", "HEAD"].includes(method) ? undefined : request.body,
+    });
+  } catch (error) {
+    if (error?.name === "AbortError" || signal?.aborted) throw error;
+    throw new Error(
+      `无法连接游戏资源代理（${path.split("/")[3] || "unknown"}）：${error?.message || "网络错误"}`,
+    );
+  }
   // A static server can return the SPA's index.html for an unconfigured API path.
   if (!response.headers.has("x-game-status")) {
     throw new Error(
       "游戏资源代理不可用，请确认当前部署支持 /api/link-games/，更新开发配置后需重启 dev",
     );
   }
+  const status = Number(response.headers.get("x-game-status"));
+  const body = await response.arrayBuffer();
+  // A 502 from the proxy is a network failure, not a game asset: never cache it.
+  if (status >= 500 || (status === 200 && !body.byteLength))
+    throw new Error(`游戏资源下载失败：HTTP ${status}（${path.slice(0, 80)}）`);
   return {
-    status: Number(response.headers.get("x-game-status")),
+    status,
     redirect: response.headers.get("x-game-location"),
     headers: {
       "content-type":
         response.headers.get("content-type") || "application/octet-stream",
     },
-    body: await response.arrayBuffer(),
+    body,
     url: request.url,
   };
 }

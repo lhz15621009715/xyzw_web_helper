@@ -176,7 +176,14 @@ export async function handleGameResource(request, fetcher = fetch) {
   const abort = () => controller.abort();
   request.signal.addEventListener("abort", abort, { once: true });
   if (request.signal.aborted) abort();
-  const timeout = setTimeout(abort, 65000);
+  // Large bundles (the game script is ~16 MB) need far longer than a small request; the timer
+  // is re-armed on every chunk so a stalled transfer still fails instead of hanging forever.
+  let timeout;
+  const arm = () => {
+    clearTimeout(timeout);
+    timeout = setTimeout(abort, 120000);
+  };
+  arm();
   const cleanup = () => {
     clearTimeout(timeout);
     request.signal.removeEventListener("abort", abort);
@@ -239,6 +246,7 @@ export async function handleGameResource(request, fetcher = fetch) {
             output.close();
             return;
           }
+          arm();
           bytes += value.byteLength;
           if (bytes > 32 * 1024 * 1024) {
             controller.abort();
@@ -257,9 +265,14 @@ export async function handleGameResource(request, fetcher = fetch) {
         await reader.cancel();
       },
     });
+    // Force an identity encoding: the upstream origin does not compress these bundles, and a
+    // compressed edge response would hide the real transfer time behind a buffer.
+    responseHeaders.set("content-encoding", "identity");
     return new Response(stream, { headers: responseHeaders });
-  } catch {
+  } catch (error) {
     cleanup();
+    // Surfaced in Cloudflare logs so a failing asset can be traced to its upstream URL.
+    console.error("[link-games]", target.href, error?.message || error);
     return new Response("Game resource request failed", {
       status: 502,
       headers: { "x-game-status": "502" },

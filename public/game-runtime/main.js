@@ -327,9 +327,21 @@ window.convertAssets = function (url) {
 
 window.loadJscAndDecode = async function (url, callback) {
   window.__multi?.report('loading', '正在下载游戏脚本')
-  const jscRes = await fetch(url, { cache: 'force-cache' })
-  if (!jscRes.ok) throw new Error('游戏脚本下载失败：HTTP ' + jscRes.status)
+  const started = Date.now()
+  // The proxy always bypasses the HTTP cache; stored copies are revalidated instead.
+  let jscRes
+  try {
+    jscRes = await fetch(url)
+  } catch (error) {
+    if (error?.name === 'AbortError') throw error
+    throw new Error('游戏脚本下载失败，请确认代理可用后重试：' + (error?.message || url))
+  }
+  if (!jscRes.ok) {
+    const seconds = ((Date.now() - started) / 1000).toFixed(1)
+    throw new Error(`游戏脚本下载失败：HTTP ${jscRes.status}（耗时 ${seconds}s）`)
+  }
   const jscData = await jscRes.arrayBuffer()
+  if (!jscData.byteLength) throw new Error('游戏脚本下载失败：内容为空')
   window.__multi?.report('loading', '正在解析游戏脚本')
   const uint8Data = new Uint8Array(jscData)
   const jsCodeData = xxtea.decrypt(uint8Data, xxtea.toBytes('0Aed5E79bbEa69f8'))
