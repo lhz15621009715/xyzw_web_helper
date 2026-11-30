@@ -14,13 +14,67 @@
 </template>
 
 <script setup>
+import { onBeforeUnmount, onMounted } from "vue";
 import { useRouter } from "vue-router";
+import { GAME_LEASE_TTL, renewGameLease } from "@/utils/gameLease";
+import { gameReservations, releaseGameToken } from "@/utils/gameReservations";
 
 const router = useRouter();
 
 const gameSrc = `${import.meta.env.BASE_URL}game/index.html`;
 
+// 由控制台跳转前写入，用于在离开游戏时释放账号占用。
+const LEASE_KEY = "xyzw_dashboard_game_lease";
+let leaseInfo = null;
+let renewTimer = null;
+
+function readLease() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(LEASE_KEY) || "null");
+    if (parsed?.tokenId && parsed?.owner) return parsed;
+  } catch {
+    /* ignore malformed entry */
+  }
+  return null;
+}
+
+function renew() {
+  if (!leaseInfo) return;
+  const next = renewGameLease(
+    gameReservations.value,
+    leaseInfo.tokenId,
+    leaseInfo.owner,
+  );
+  if (next) gameReservations.value = next;
+}
+
+function release() {
+  if (!leaseInfo) return;
+  releaseGameToken(leaseInfo.tokenId, leaseInfo.owner);
+  try {
+    localStorage.removeItem(LEASE_KEY);
+  } catch {
+    /* storage unavailable */
+  }
+  leaseInfo = null;
+}
+
+onMounted(() => {
+  leaseInfo = readLease();
+  if (!leaseInfo) return;
+  // 游戏进行中续租，避免 120s TTL 到期后助手连接抢先重连造成互踢。
+  renewTimer = setInterval(renew, Math.floor(GAME_LEASE_TTL / 3));
+  window.addEventListener("pagehide", release);
+});
+
+onBeforeUnmount(() => {
+  clearInterval(renewTimer);
+  window.removeEventListener("pagehide", release);
+  release();
+});
+
 function goBack() {
+  release();
   router.push("/admin/dashboard");
 }
 </script>

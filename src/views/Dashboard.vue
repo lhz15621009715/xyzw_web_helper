@@ -66,6 +66,7 @@ import { computed, onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import useIndexedDB from "@/hooks/useIndexedDB";
 import { useTokenStore } from "@/stores/tokenStore";
+import { acquireGameToken, releaseGameToken } from "@/utils/gameReservations";
 import { startPayloadBattleFlow } from "@/utils/payloadBattleRunner";
 
 const router = useRouter();
@@ -144,12 +145,63 @@ const openGame = async () => {
     message.error("未找到该Token的BIN数据");
     return;
   }
+
+  // 关键：进游戏前必须先让助手的 WS 连接彻底断开。
+  // 否则助手与游戏用同一账号在两处登录，服务端会把先登录的一方踢下线，
+  // 表现为首次打开游戏时提示「在其他地方登录」（刷新后助手连接已断，故不再复现）。
+  const leaseOwner = `dashboard-game:${token.id}:${Date.now()}`;
+  try {
+    await acquireGameToken(token.id, leaseOwner, token.id);
+  } catch (error) {
+    message.error(
+      error?.message || "该账号已在其他游戏窗口中运行，请先关闭后重试",
+    );
+    return;
+  }
+
+  try {
+    await tokenStore.closeWebSocketConnectionAsync(token.id);
+    // 等待助手连接真正进入非连接态，最多 6 秒（与连接关闭上限一致）。
+    for (
+      let retry = 0;
+      retry < 60 &&
+      ["connected", "connecting", "disconnecting"].includes(
+        tokenStore.getWebSocketStatus(token.id),
+      );
+      retry++
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    if (
+      ["connected", "connecting", "disconnecting"].includes(
+        tokenStore.getWebSocketStatus(token.id),
+      )
+    ) {
+      message.error("助手连接尚未停止，请稍后重新进入游戏");
+      releaseGameToken(token.id, leaseOwner);
+      return;
+    }
+  } catch (error) {
+    releaseGameToken(token.id, leaseOwner);
+    message.error(error?.message || "停止助手连接失败，请稍后重试");
+    return;
+  }
+
   const converted = convertBinToLx(binData);
   const hex = Array.from(converted)
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
   localStorage.setItem(`bin_data_${token.id}`, hex);
   localStorage.setItem("current_bin_id", token.id);
+  // 交给 GamePlayer 续租/释放，避免离开游戏后账号占用一直挂着。
+  try {
+    localStorage.setItem(
+      "xyzw_dashboard_game_lease",
+      JSON.stringify({ tokenId: token.id, owner: leaseOwner }),
+    );
+  } catch {
+    /* storage unavailable: lease will expire by TTL */
+  }
   let binList = [];
   try {
     binList = JSON.parse(localStorage.getItem("bin_file_list") || "[]");
