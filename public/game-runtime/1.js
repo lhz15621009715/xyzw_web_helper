@@ -975,7 +975,6 @@ if (window.__require) {
 
       // 诊断开关：首次检测时打印战斗实例与结果结构，便于定位问题
       let __probDebugLeft = 3;
-      let __probLastDiag = '';
       let __probLastLevelId = 0;
       function tryBattle(battleData, extendConfig = {}, timeScale = 100) {
         const ServerBattleLauncher = window.__require('launcher-server').ServerBattleLauncher;
@@ -1034,28 +1033,14 @@ if (window.__require) {
               valDump = parts.slice(0, 12).join(' ');
               // 统计双方存活数量，判断战斗是没推进还是真的全灭
               const alive = (t) => {
-                if (!t || !t.team) return '?';
-                let n = 0;
-                let total = 0;
-                const it = t.team instanceof Map ? t.team.values() : Object.values(t.team);
-                for (const f of it) {
-                  total++;
-                  if (f && f.hp > 0) n++;
-                }
-                return n + '/' + total;
+                const stat = countAliveUnits(t);
+                return stat ? stat.alive + '/' + stat.total : '?';
               };
               teamDump =
-                'left=' + alive(battleResult.leftTeam || battleResult.sponsor) +
-                ' right=' + alive(battleResult.rightTeam || battleResult.enemy);
+                'left=' + alive(battleResult.sponsor || battleResult.leftTeam) +
+                ' right=' + alive(battleResult.enemy || battleResult.rightTeam);
             }
           } catch (e) {}
-          __probLastDiag = [
-            'round=' + (battleResult && typeof battleResult.round === 'number' ? battleResult.round : 'no'),
-            'isWin=' + (battleResult && battleResult.isWin),
-            'to=' + timedOut,
-            'keys=' + keys.length,
-            teamDump
-          ].join(' ');
           console.log(
             '[概率检测诊断] battleDataId=', battleData.id,
             'mode=', battleData.mode,
@@ -1163,23 +1148,37 @@ if (window.__require) {
         return { ok: true, isWin, round };
       }
 
+      // 统计一支队伍里还有多少单位活着，取不到结构时返回 null。
+      // 结算结果的队伍结构是 { teamInfo: [...] }（数组），
+      // 而战斗数据里的队伍是 { team: Map }，两种都要认。
+      function countAliveUnits(team) {
+        if (!team) return null;
+        const lists = [];
+        if (Array.isArray(team.teamInfo)) lists.push(team.teamInfo);
+        if (team.team instanceof Map) lists.push(Array.from(team.team.values()));
+        else if (team.team && typeof team.team === 'object') lists.push(Object.values(team.team));
+        if (Array.isArray(team)) lists.push(team);
+        let total = 0;
+        let alive = 0;
+        for (const list of lists) {
+          for (const f of list) {
+            if (!f || typeof f !== 'object') continue;
+            total++;
+            const hp = typeof f.hp === 'number' ? f.hp : f.curHp;
+            if (typeof hp === 'number' && hp > 0) alive++;
+          }
+        }
+        return total === 0 ? null : { alive, total };
+      }
+
       // 兜底：比较左右队伍存活数推断胜负，推断不出返回 null
       function guessWinByTeam(result) {
         try {
-          const left = result.leftTeam || result.sponsor;
-          const right = result.rightTeam || result.enemy;
-          const alive = (t) => {
-            if (!t || !t.team) return null;
-            let n = 0;
-            const iter = t.team instanceof Map ? t.team.values() : Object.values(t.team);
-            for (const f of iter) if (f && f.hp > 0) n++;
-            return n;
-          };
-          const ls = alive(left);
-          const rs = alive(right);
-          if (ls === null || rs === null) return null;
-          if (rs === 0 && ls > 0) return true;
-          if (ls === 0) return false;
+          const left = countAliveUnits(result.leftTeam) || countAliveUnits(result.sponsor);
+          const right = countAliveUnits(result.rightTeam) || countAliveUnits(result.enemy);
+          if (!left || !right) return null;
+          if (right.alive === 0 && left.alive > 0) return true;
+          if (left.alive === 0) return false;
           return null;
         } catch (e) {
           return null;
@@ -1273,11 +1272,9 @@ if (window.__require) {
             avgRound = '无';
           }
           const errTip = errorCount > 0 ? ` 异常: ${errorCount}` : '';
-          // 胜率为 0 时把诊断一并显示，便于判断是「真的输」还是「结果没拿到」
-          const diagTip = winCount === 0 && __probLastDiag ? ` [${__probLastDiag}]` : '';
           const idTip = __probLastLevelId ? ` 关卡${__probLastLevelId}` : '';
           TipsManager.SHOW_TIP(
-            `${battleName}${idTip} 胜: ${winCount} 负: ${loseCount} 概率: ${probility.toFixed(2)}% 平均回合: ${avgRound}${errTip}${diagTip}`
+            `${battleName}${idTip} 胜: ${winCount} 负: ${loseCount} 概率: ${probility.toFixed(2)}% 平均回合: ${avgRound}${errTip}`
           );
         }
         const stopped = () => !env || env.isStop === true;
