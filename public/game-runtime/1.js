@@ -973,6 +973,8 @@ if (window.__require) {
         });
       }
 
+      // 诊断开关：首次检测时打印战斗实例与结果结构，便于定位问题
+      let __probDebugLeft = 3;
       function tryBattle(battleData, extendConfig = {}, timeScale = 100) {
         const ServerBattleLauncher = window.__require('launcher-server').ServerBattleLauncher;
         const battleLauncher = new ServerBattleLauncher();
@@ -985,21 +987,73 @@ if (window.__require) {
         });
         let currentTime = Date.now();
         let battleResult = null;
+        const debug = __probDebugLeft > 0;
         battle.BattleResult.add((result) => {
           battleResult = result;
           battle.endBattle();
         });
         battle.startBattle();
         let iterationCount = 0;
+        // 一局战斗最多推进 30 秒虚拟时间（每帧 20ms），超过视为异常。
+        const MAX_ITERATIONS = 30 * 1000 / 20;
         while (!battle.isQuitted) {
           battle.update(currentTime);
           currentTime += 20;
 
-          if (iterationCount++ >= 30 * 60 * 50) {
-            throw new Error('战斗时间过长!');
+          if (iterationCount++ >= MAX_ITERATIONS) {
+            try {
+              battle.endBattle();
+            } catch (e) {}
+            break;
           }
         }
+        if (debug) {
+          __probDebugLeft--;
+          let keys = [];
+          try {
+            keys = battleResult ? Object.keys(battleResult) : [];
+          } catch (e) {}
+          console.log(
+            '[概率检测诊断]',
+            'battle存在=', !!battle,
+            'battleDataId=', battleData.id,
+            'isQuitted=', battle.isQuitted,
+            'iterations=', iterationCount,
+            'result为null=', battleResult === null,
+            'resultKeys=', keys,
+            'isWin=', battleResult && battleResult.isWin,
+            'round=', battleResult && battleResult.round
+          );
+        }
         return battleResult;
+      }
+
+      // 兼容不同版本的战斗结果结构，取胜负与回合数。
+      function readBattleOutcome(result, maxRound) {
+        if (!result) return { ok: false, isWin: false, round: 0 };
+        let isWin = false;
+        if (typeof result.isWin === 'boolean') {
+          isWin = result.isWin;
+        } else if (typeof result.win === 'boolean') {
+          isWin = result.win;
+        } else if (typeof result.result === 'number') {
+          isWin = result.result === 1;
+        }
+        let round = Number(result.round);
+        if (!Number.isFinite(round)) {
+          round = Number(result.roundCount);
+        }
+        if (!Number.isFinite(round)) {
+          round = Number(result.totalRound);
+        }
+        if (!Number.isFinite(round)) {
+          round = 0;
+        }
+        // 打满回合上限仍未分胜负，按失败计。
+        if (!isWin && maxRound && round >= maxRound) {
+          isWin = false;
+        }
+        return { ok: true, isWin, round };
       }
 
       async function checkBattleProbility(
@@ -1043,6 +1097,10 @@ if (window.__require) {
           rightTeam.team.set(index, fighter);
         }
         const battleData = new dataIndex.BattleData();
+        // battleData.id 必须赋值：ServerBattleLauncher 以此为战斗实例的标识，
+        // 缺失会导致 BattleResult 无法回传到本次创建的实例，
+        // 表现为胜率 0%、平均回合 0。
+        battleData.id = Date.now();
         battleData.mode = battleMode;
         battleData.options = battleOptions;
         battleData.version = getBattleVersion();
@@ -1052,40 +1110,70 @@ if (window.__require) {
 
         let winCount = 0;
         let loseCount = 0;
+        let errorCount = 0;
         let winRoundSum = 0;
+        let lastTipAt = 0;
         function showBattleProbility() {
-          let probility = 0;
           const totalCount = winCount + loseCount;
-          probility = (100 * winCount) / totalCount;
-          const avgRound = winCount > 0 ? (winRoundSum / winCount).toFixed(2) : 0;
-          TipsManager.SHOW_TIP(
-            `${battleName} 胜: ${winCount} 负: ${loseCount} 概率: ${probility.toFixed(2)}% 平均回合: ${avgRound}`
-          );
-        }
-        for (let randomSeed = 1; randomSeed <= 9999; randomSeed++) {
-          if (env.isStop) {
+          if (totalCount === 0) {
+            TipsManager.SHOW_TIP(`${battleName} 检测中… 胜: 0 负: 0`);
             return;
           }
-          battleData.randomSeed = randomSeed;
-          const battleResult = tryBattle(battleData);
-          if (onBattleEnd) {
-            onBattleEnd(battleResult, env);
-          } else {
-            if (battleResult.isWin) {
-              winCount++;
-              winRoundSum += battleResult.round;
-            } else {
+          const probility = (100 * winCount) / totalCount;
+          const avgRound = winCount > 0 ? (winRoundSum / winCount).toFixed(2) : '-';
+          const errTip = errorCount > 0 ? ` 异常: ${errorCount}` : '';
+          TipsManager.SHOW_TIP(
+            `${battleName} 胜: ${winCount} 负: ${loseCount} 概率: ${probility.toFixed(2)}% 平均回合: ${avgRound}${errTip}`
+          );
+        }
+        const stopped = () => !env || env.isStop === true;
+        try {
+          for (let randomSeed = 1; randomSeed <= 9999; randomSeed++) {
+            if (stopped()) {
+              break;
+            }
+            battleData.randomSeed = randomSeed;
+            battleData.id = Date.now() + randomSeed;
+            let battleResult = null;
+            try {
+              battleResult = tryBattle(battleData);
+            } catch (error) {
+              // 单局异常不应中断整体统计
+              errorCount++;
               loseCount++;
+              continue;
+            }
+            const outcome = readBattleOutcome(battleResult, maxRound);
+            if (onBattleEnd) {
+              if (outcome.ok) {
+                onBattleEnd(battleResult, env);
+              }
+            } else {
+              if (!outcome.ok) {
+                errorCount++;
+                loseCount++;
+              } else if (outcome.isWin) {
+                winCount++;
+                winRoundSum += outcome.round;
+              } else {
+                loseCount++;
+              }
             }
             const totalCount = winCount + loseCount;
-            if (totalCount % 10 == 0) {
+            if (totalCount - lastTipAt >= 10) {
+              lastTipAt = totalCount;
               showBattleProbility();
             }
+            await new Promise((f) => setTimeout(f, 0));
           }
-          await new Promise((f) => setTimeout(f, 0));
+        } finally {
+          // 循环结束后补一次，避免最后不足 10 局的结果丢失
+          if (!onBattleEnd) {
+            showBattleProbility();
+          }
         }
 
-        while (!env.isStop) {
+        while (!stopped()) {
           if (onBattleEnd) {
             onBattleEnd(null, env);
           } else {
@@ -1206,9 +1294,6 @@ if (window.__require) {
             checkBattleBtn.node.setPosition(btnTeamPos.x - 100, btnTeamPos.y + 390);
             checkBattleBtn.onClick(async () => {
               UI_NightmarePanel.env.isStop = !UI_NightmarePanel.env.isStop;
-              if (UI_NightmarePanel.env.isStop) {
-                UI_NightmarePanel.env = { isStop: true };
-              }
               checkBattleBtn.getChild('title').text = UI_NightmarePanel.env.isStop
                 ? '检测概率'
                 : '停止检测';
@@ -1348,9 +1433,6 @@ if (window.__require) {
             checkBattleBtn.onClick(async () => {
               const TipsManager = window.__require('TipsManager');
               UI_NightmareStarPanel.env.isStop = !UI_NightmareStarPanel.env.isStop;
-              if (UI_NightmareStarPanel.env.isStop) {
-                UI_NightmareStarPanel.env = { isStop: true, counts: [0, 0, 0, 0] };
-              }
               checkBattleBtn.getChild('title').text = UI_NightmareStarPanel.env.isStop
                 ? '检测概率'
                 : '停止检测';
@@ -1495,9 +1577,6 @@ if (window.__require) {
             checkBattleBtn.node.setPosition(btnFightPos.x - 100, btnFightPos.y + 130);
             checkBattleBtn.onClick(async () => {
               UI_NightmareRacePanel.env.isStop = !UI_NightmareRacePanel.env.isStop;
-              if (UI_NightmareRacePanel.env.isStop) {
-                UI_NightmareRacePanel.env = { isStop: true };
-              }
               checkBattleBtn.getChild('title').text = UI_NightmareRacePanel.env.isStop
                 ? '检测概率'
                 : '停止检测';
@@ -1639,9 +1718,6 @@ if (window.__require) {
             checkBattleBtn.node.setPosition(btnBackPos.x + 20, btnBackPos.y + 380);
             checkBattleBtn.onClick(async () => {
               UI_EvoTowerMainPanel.env.isStop = !UI_EvoTowerMainPanel.env.isStop;
-              if (UI_EvoTowerMainPanel.env.isStop) {
-                UI_EvoTowerMainPanel.env = { isStop: true };
-              }
               checkBattleBtn.getChild('title').text = UI_EvoTowerMainPanel.env.isStop
                 ? '检测概率'
                 : '停止检测';
@@ -1729,9 +1805,6 @@ if (window.__require) {
             checkBattleBtn.node.setPosition(btnBackPos.x + 20, btnBackPos.y + 180);
             checkBattleBtn.onClick(async () => {
               UI_TowerMainPanel.env.isStop = !UI_TowerMainPanel.env.isStop;
-              if (UI_TowerMainPanel.env.isStop) {
-                UI_TowerMainPanel.env = { isStop: true };
-              }
               checkBattleBtn.getChild('title').text = UI_TowerMainPanel.env.isStop
                 ? '检测概率'
                 : '停止检测';
@@ -1830,9 +1903,6 @@ if (window.__require) {
             checkBattleBtn.node.setPosition(btnBackPos.x + 145, btnBackPos.y + 30);
             checkBattleBtn.onClick(async () => {
               GeniePanel.env.isStop = !GeniePanel.env.isStop;
-              if (GeniePanel.env.isStop) {
-                GeniePanel.env = { isStop: true };
-              }
               checkBattleBtn.getChild('title').text = GeniePanel.env.isStop
                 ? '检测概率'
                 : '停止检测';
