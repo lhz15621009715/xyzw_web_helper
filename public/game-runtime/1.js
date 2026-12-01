@@ -1011,10 +1011,14 @@ if (window.__require) {
             break;
           }
         }
+        // 事件回调给的 result 可能只是简化结构（缺 round 等字段）。
+        // 完整结果通常挂在 battle 实例或 battleData 上，依次兜底取更完整的那个。
+        battleResult = pickRichestResult(battle, battleData, battleResult);
         if (debug) {
           __probDebugLeft--;
           let keys = [];
           let valDump = '';
+          let teamDump = '';
           try {
             if (battleResult) {
               keys = Object.keys(battleResult);
@@ -1027,14 +1031,30 @@ if (window.__require) {
                   parts.push(k + '=' + v);
                 }
               }
-              valDump = parts.slice(0, 10).join(' ');
+              valDump = parts.slice(0, 12).join(' ');
+              // 统计双方存活数量，判断战斗是没推进还是真的全灭
+              const alive = (t) => {
+                if (!t || !t.team) return '?';
+                let n = 0;
+                let total = 0;
+                const it = t.team instanceof Map ? t.team.values() : Object.values(t.team);
+                for (const f of it) {
+                  total++;
+                  if (f && f.hp > 0) n++;
+                }
+                return n + '/' + total;
+              };
+              teamDump =
+                'left=' + alive(battleResult.leftTeam || battleResult.sponsor) +
+                ' right=' + alive(battleResult.rightTeam || battleResult.enemy);
             }
           } catch (e) {}
           __probLastDiag = [
-            'null=' + (battleResult === null),
+            'round=' + (battleResult && typeof battleResult.round === 'number' ? battleResult.round : 'no'),
+            'isWin=' + (battleResult && battleResult.isWin),
             'to=' + timedOut,
-            'it=' + iterationCount,
-            'keys=' + keys.length
+            'keys=' + keys.length,
+            teamDump
           ].join(' ');
           console.log(
             '[概率检测诊断] battleDataId=', battleData.id,
@@ -1044,7 +1064,8 @@ if (window.__require) {
             'timedOut=', timedOut,
             'iters=', iterationCount,
             'keys=', keys,
-            'values=', valDump
+            'values=', valDump,
+            '存活=', teamDump
           );
         }
         return battleResult;
@@ -1078,6 +1099,41 @@ if (window.__require) {
         return team;
       }
 
+      // 从多个可能的位置挑出信息最完整的结果对象。
+      // 事件回调给的 result 可能缺少 round/sponsor 等字段，
+      // 完整结果一般挂在 battle 实例或 battleData 上。
+      function pickRichestResult(battle, battleData, eventResult) {
+        const candidates = [
+          eventResult,
+          battle && battle.battleResult,
+          battle && battle.result,
+          battle && battle._battleResult,
+          battle && battle.battleInputData && battle.battleInputData.battleResult,
+          battleData && battleData.battleResult,
+          battleData && battleData.result
+        ];
+        const score = (r) => {
+          if (!r || typeof r !== 'object') return -1;
+          let s = 0;
+          if (typeof r.isWin === 'boolean') s += 10;
+          if (typeof r.round === 'number') s += 10;
+          if (r.sponsor) s += 5;
+          if (r.leftTeam) s += 3;
+          if (r.rightTeam) s += 3;
+          return s;
+        };
+        let best = eventResult;
+        let bestScore = score(eventResult);
+        for (const c of candidates) {
+          const s = score(c);
+          if (s > bestScore) {
+            best = c;
+            bestScore = s;
+          }
+        }
+        return best;
+      }
+
       // 兼容不同版本的战斗结果结构，取胜负与回合数。
       function readBattleOutcome(result, maxRound) {
         if (!result) return { ok: false, isWin: false, round: 0 };
@@ -1087,11 +1143,16 @@ if (window.__require) {
         else if (typeof result.isVictory === 'boolean') isWin = result.isVictory;
         else if (typeof result.result === 'number') isWin = result.result === 1;
         else if (typeof result.winFlag === 'number') isWin = result.winFlag === 1;
-        let round = Number(result.round);
-        if (!Number.isFinite(round)) round = Number(result.roundCount);
-        if (!Number.isFinite(round)) round = Number(result.totalRound);
-        if (!Number.isFinite(round)) round = Number(result.curRound);
-        if (!Number.isFinite(round)) round = 0;
+        // 回合数：注意 null/undefined 转 Number 会得到 0/NaN，
+        // 必须先用 typeof 判数，否则 null 会被当成 0 而不再尝试其它字段名。
+        const pickNumber = (...names) => {
+          for (const n of names) {
+            const v = result[n];
+            if (typeof v === 'number' && Number.isFinite(v) && v > 0) return v;
+          }
+          return 0;
+        };
+        const round = pickNumber('round', 'roundCount', 'totalRound', 'curRound', 'curRoundCount');
         // 结构里完全没有胜负字段时，用右侧队伍是否全灭兜底判断
         if (typeof isWin !== 'boolean') {
           isWin = guessWinByTeam(result);
@@ -1192,6 +1253,8 @@ if (window.__require) {
         let loseCount = 0;
         let errorCount = 0;
         let winRoundSum = 0;
+        let loseRoundSum = 0;
+        let loseRoundCounted = 0;
         let lastTipAt = 0;
         function showBattleProbility() {
           const totalCount = winCount + loseCount;
@@ -1200,9 +1263,18 @@ if (window.__require) {
             return;
           }
           const probility = (100 * winCount) / totalCount;
-          const avgRound = winCount > 0 ? (winRoundSum / winCount).toFixed(2) : '-';
+          // 平均回合：优先展示胜局回合；全输时展示负局回合，避免误导为「没有回合数据」
+          let avgRound;
+          if (winCount > 0) {
+            avgRound = (winRoundSum / winCount).toFixed(2);
+          } else if (loseRoundCounted > 0) {
+            avgRound = (loseRoundSum / loseRoundCounted).toFixed(2) + '(负局)';
+          } else {
+            avgRound = '无';
+          }
           const errTip = errorCount > 0 ? ` 异常: ${errorCount}` : '';
-          const diagTip = errorCount > 0 && __probLastDiag ? ` [${__probLastDiag}]` : '';
+          // 胜率为 0 时把诊断一并显示，便于判断是「真的输」还是「结果没拿到」
+          const diagTip = winCount === 0 && __probLastDiag ? ` [${__probLastDiag}]` : '';
           const idTip = __probLastLevelId ? ` 关卡${__probLastLevelId}` : '';
           TipsManager.SHOW_TIP(
             `${battleName}${idTip} 胜: ${winCount} 负: ${loseCount} 概率: ${probility.toFixed(2)}% 平均回合: ${avgRound}${errTip}${diagTip}`
@@ -1237,6 +1309,10 @@ if (window.__require) {
                 winRoundSum += outcome.round;
               } else {
                 loseCount++;
+                if (outcome.round > 0) {
+                  loseRoundSum += outcome.round;
+                  loseRoundCounted++;
+                }
               }
             }
             const totalCount = winCount + loseCount;
