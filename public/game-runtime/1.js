@@ -975,6 +975,8 @@ if (window.__require) {
 
       // 诊断开关：首次检测时打印战斗实例与结果结构，便于定位问题
       let __probDebugLeft = 3;
+      let __probLastDiag = '';
+      let __probLastLevelId = 0;
       function tryBattle(battleData, extendConfig = {}, timeScale = 100) {
         const ServerBattleLauncher = window.__require('launcher-server').ServerBattleLauncher;
         const battleLauncher = new ServerBattleLauncher();
@@ -996,11 +998,13 @@ if (window.__require) {
         let iterationCount = 0;
         // 一局战斗最多推进 30 秒虚拟时间（每帧 20ms），超过视为异常。
         const MAX_ITERATIONS = 30 * 1000 / 20;
+        let timedOut = false;
         while (!battle.isQuitted) {
           battle.update(currentTime);
           currentTime += 20;
 
           if (iterationCount++ >= MAX_ITERATIONS) {
+            timedOut = true;
             try {
               battle.endBattle();
             } catch (e) {}
@@ -1010,50 +1014,115 @@ if (window.__require) {
         if (debug) {
           __probDebugLeft--;
           let keys = [];
+          let valDump = '';
           try {
-            keys = battleResult ? Object.keys(battleResult) : [];
+            if (battleResult) {
+              keys = Object.keys(battleResult);
+              // 只 dump 布尔/数字/字符串这类可直接判断的字段
+              const parts = [];
+              for (const k of keys) {
+                const v = battleResult[k];
+                const t = typeof v;
+                if (t === 'boolean' || t === 'number' || t === 'string') {
+                  parts.push(k + '=' + v);
+                }
+              }
+              valDump = parts.slice(0, 10).join(' ');
+            }
           } catch (e) {}
+          __probLastDiag = [
+            'null=' + (battleResult === null),
+            'to=' + timedOut,
+            'it=' + iterationCount,
+            'keys=' + keys.length
+          ].join(' ');
           console.log(
-            '[概率检测诊断]',
-            'battle存在=', !!battle,
-            'battleDataId=', battleData.id,
+            '[概率检测诊断] battleDataId=', battleData.id,
+            'mode=', battleData.mode,
             'isQuitted=', battle.isQuitted,
-            'iterations=', iterationCount,
             'result为null=', battleResult === null,
-            'resultKeys=', keys,
-            'isWin=', battleResult && battleResult.isWin,
-            'round=', battleResult && battleResult.round
+            'timedOut=', timedOut,
+            'iters=', iterationCount,
+            'keys=', keys,
+            'values=', valDump
           );
         }
         return battleResult;
       }
 
+      // 复制一支队伍，避免战斗过程修改原对象导致后续局数据污染
+      function cloneTeam(source) {
+        if (!source) return source;
+        const dataIndex = window.__require('data-index');
+        const team = new dataIndex.BattleTeam();
+        for (const key of Object.keys(source)) {
+          if (key === 'team') continue;
+          const value = source[key];
+          if (value instanceof Map) team[key] = new Map(value);
+          else if (Array.isArray(value)) team[key] = value.slice();
+          else team[key] = value;
+        }
+        team.team = new Map();
+        if (source.team instanceof Map) {
+          for (const [idx, f] of source.team) {
+            const nf = new dataIndex.Fighter();
+            for (const k of Object.keys(f)) {
+              const v = f[k];
+              if (v instanceof Map) nf[k] = new Map(v);
+              else if (Array.isArray(v)) nf[k] = v.slice();
+              else nf[k] = v;
+            }
+            team.team.set(idx, nf);
+          }
+        }
+        return team;
+      }
+
       // 兼容不同版本的战斗结果结构，取胜负与回合数。
       function readBattleOutcome(result, maxRound) {
         if (!result) return { ok: false, isWin: false, round: 0 };
-        let isWin = false;
-        if (typeof result.isWin === 'boolean') {
-          isWin = result.isWin;
-        } else if (typeof result.win === 'boolean') {
-          isWin = result.win;
-        } else if (typeof result.result === 'number') {
-          isWin = result.result === 1;
-        }
+        let isWin;
+        if (typeof result.isWin === 'boolean') isWin = result.isWin;
+        else if (typeof result.win === 'boolean') isWin = result.win;
+        else if (typeof result.isVictory === 'boolean') isWin = result.isVictory;
+        else if (typeof result.result === 'number') isWin = result.result === 1;
+        else if (typeof result.winFlag === 'number') isWin = result.winFlag === 1;
         let round = Number(result.round);
-        if (!Number.isFinite(round)) {
-          round = Number(result.roundCount);
+        if (!Number.isFinite(round)) round = Number(result.roundCount);
+        if (!Number.isFinite(round)) round = Number(result.totalRound);
+        if (!Number.isFinite(round)) round = Number(result.curRound);
+        if (!Number.isFinite(round)) round = 0;
+        // 结构里完全没有胜负字段时，用右侧队伍是否全灭兜底判断
+        if (typeof isWin !== 'boolean') {
+          isWin = guessWinByTeam(result);
+          // 推算不出来就标记为无法判定，交给上层计为异常
+          if (isWin === null) return { ok: false, isWin: false, round };
         }
-        if (!Number.isFinite(round)) {
-          round = Number(result.totalRound);
-        }
-        if (!Number.isFinite(round)) {
-          round = 0;
-        }
-        // 打满回合上限仍未分胜负，按失败计。
-        if (!isWin && maxRound && round >= maxRound) {
-          isWin = false;
-        }
+        if (!isWin && maxRound && round >= maxRound) isWin = false;
         return { ok: true, isWin, round };
+      }
+
+      // 兜底：比较左右队伍存活数推断胜负，推断不出返回 null
+      function guessWinByTeam(result) {
+        try {
+          const left = result.leftTeam || result.sponsor;
+          const right = result.rightTeam || result.enemy;
+          const alive = (t) => {
+            if (!t || !t.team) return null;
+            let n = 0;
+            const iter = t.team instanceof Map ? t.team.values() : Object.values(t.team);
+            for (const f of iter) if (f && f.hp > 0) n++;
+            return n;
+          };
+          const ls = alive(left);
+          const rs = alive(right);
+          if (ls === null || rs === null) return null;
+          if (rs === 0 && ls > 0) return true;
+          if (ls === 0) return false;
+          return null;
+        } catch (e) {
+          return null;
+        }
       }
 
       async function checkBattleProbility(
@@ -1071,6 +1140,11 @@ if (window.__require) {
         const TipsManager = window.__require('TipsManager');
         const Configs = window.__require('Configs');
         const dataIndex = window.__require('data-index');
+        try {
+          __probLastLevelId = (battleOptions && battleOptions.get && battleOptions.get('genieLevelId')) || 0;
+        } catch (e) {
+          __probLastLevelId = 0;
+        }
         const rightTeam = new dataIndex.BattleTeam();
         rightTeam.legacyColor = rightColor || 0;
         for (const [id, index, level] of rightMonsters) {
@@ -1096,17 +1170,23 @@ if (window.__require) {
           fighter.star = 0;
           rightTeam.team.set(index, fighter);
         }
-        const battleData = new dataIndex.BattleData();
-        // battleData.id 必须赋值：ServerBattleLauncher 以此为战斗实例的标识，
-        // 缺失会导致 BattleResult 无法回传到本次创建的实例，
-        // 表现为胜率 0%、平均回合 0。
-        battleData.id = Date.now();
-        battleData.mode = battleMode;
-        battleData.options = battleOptions;
-        battleData.version = getBattleVersion();
-        battleData.leftTeam = getLeftBattleTeam(addAttributeBonus, addAttributes);
-        battleData.rightTeam = rightTeam;
-        battleData.maxRound = maxRound;
+        // 战斗数据必须每局重建：createBattleById 会改动 battleData 内部状态
+        // （血量、能量、结算标记等），复用同一个对象会让第二局起全部判负，
+        // 表现为「胜 0 负 N 概率 0%」。leftTeam/rightTeam 也一并重建。
+        const leftTeamCache = getLeftBattleTeam(addAttributeBonus, addAttributes);
+        const rightTeamCache = rightTeam;
+        const buildBattleData = (seed) => {
+          const bd = new dataIndex.BattleData();
+          bd.id = Date.now() + seed;
+          bd.randomSeed = seed;
+          bd.mode = battleMode;
+          bd.options = battleOptions;
+          bd.version = getBattleVersion();
+          bd.leftTeam = cloneTeam(leftTeamCache);
+          bd.rightTeam = cloneTeam(rightTeamCache);
+          bd.maxRound = maxRound;
+          return bd;
+        };
 
         let winCount = 0;
         let loseCount = 0;
@@ -1122,8 +1202,10 @@ if (window.__require) {
           const probility = (100 * winCount) / totalCount;
           const avgRound = winCount > 0 ? (winRoundSum / winCount).toFixed(2) : '-';
           const errTip = errorCount > 0 ? ` 异常: ${errorCount}` : '';
+          const diagTip = errorCount > 0 && __probLastDiag ? ` [${__probLastDiag}]` : '';
+          const idTip = __probLastLevelId ? ` 关卡${__probLastLevelId}` : '';
           TipsManager.SHOW_TIP(
-            `${battleName} 胜: ${winCount} 负: ${loseCount} 概率: ${probility.toFixed(2)}% 平均回合: ${avgRound}${errTip}`
+            `${battleName}${idTip} 胜: ${winCount} 负: ${loseCount} 概率: ${probility.toFixed(2)}% 平均回合: ${avgRound}${errTip}${diagTip}`
           );
         }
         const stopped = () => !env || env.isStop === true;
@@ -1132,11 +1214,9 @@ if (window.__require) {
             if (stopped()) {
               break;
             }
-            battleData.randomSeed = randomSeed;
-            battleData.id = Date.now() + randomSeed;
             let battleResult = null;
             try {
-              battleResult = tryBattle(battleData);
+              battleResult = tryBattle(buildBattleData(randomSeed));
             } catch (error) {
               // 单局异常不应中断整体统计
               errorCount++;
@@ -1909,6 +1989,7 @@ if (window.__require) {
               if (!GeniePanel.env.isStop) {
                 const battleOptions = new Map();
                 const Configs = window.__require('Configs');
+                const TipsManager = window.__require('TipsManager');
                 let genieType = 0;
                 if (this.ui.m_isPearl.selectedPage == 'true') {
                   genieType = 5;
@@ -1920,6 +2001,14 @@ if (window.__require) {
                 const genieLevelId = genieType * 1000 + targetIdx;
                 const genieConfig = Configs.GenieLevelConf.getById(genieLevelId);
                 const genieNames = ['', '魏国', '蜀国', '吴国', '群雄', '深海'];
+                const levelLabel = `${genieNames[genieType]}灯神${targetIdx}`;
+                if (!genieConfig || !genieConfig.monsters || !genieConfig.monsters.length) {
+                  TipsManager.SHOW_TIP(`${levelLabel} 关卡配置缺失 (id=${genieLevelId})，无法检测`);
+                  return;
+                }
+                // 与「开始模拟」保持一致：battleOptions 必须带上 genieLevelId，
+                // 否则深海等关卡构建不出正确的敌方队伍，导致每局都判负。
+                battleOptions.set('genieLevelId', genieLevelId);
                 checkBattleProbility(
                   `${genieNames[genieType]}灯神${targetIdx}`,
                   GeniePanel.env,

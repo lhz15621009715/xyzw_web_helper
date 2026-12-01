@@ -277,7 +277,7 @@ window.__multi = {
 
 // Script tags carry a version so a corrected loader is not served from the HTTP cache.
 const BOOT_SCRIPTS = ["patch.js", "src/settings.js", "game-defines.js", "utils/boot.js", "gm-support.js", "xyzw.ready.js", "1.js", "4.js", "cocos2d-js-min.js", "main.js"];
-const BOOT_VERSIONS = { "main.js": "20261130.1", "1.js": "20261201.1" };
+const BOOT_VERSIONS = { "main.js": "20261130.1", "1.js": "20261201.3" };
 async function boot() {
   for (const src of BOOT_SCRIPTS) {
     if (disposed) return;
